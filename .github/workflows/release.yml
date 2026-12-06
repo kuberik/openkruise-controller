@@ -4,13 +4,19 @@ on:
   push:
     tags:
       - "v*.*.*"
+  # cut-release.yml dispatches this on the tag it pushes.
+  workflow_dispatch:
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # git-cliff needs the history and the previous tags for the notes.
+          fetch-depth: 0
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -18,7 +24,11 @@ jobs:
           go-version-file: go.mod
 
       - name: Generate Changelog
-        run: make changelog-current
+        # A final release's notes cover everything since the previous final
+        # release, not just the commits since its last release candidate.
+        run: |
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then export GIT_CLIFF_IGNORE_TAGS='-rc\.'; fi
+          make changelog-current
 
       - name: Build Kustomize Manifests
         run: |
@@ -31,5 +41,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body_path: CHANGELOG-current.md
+          # A tag with a pre-release suffix (v0.2.0-rc.0, v1.0.0-beta.2) must
+          # not be published as a normal release: GitHub would show it as
+          # "Latest" and anyone following the repo's releases would take a
+          # release candidate for the stable one. SemVer puts that suffix
+          # after a hyphen, and a plain release tag never contains one.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/install.yaml
