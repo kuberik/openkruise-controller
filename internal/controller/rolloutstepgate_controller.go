@@ -442,7 +442,7 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// KuberikBakeHealthy is updated in each branch alongside Stalled so both
 	// conditions land in a single Status().Update() call.
 	log.V(1).Info("Stalled condition decision point", "bakeFailed", bakeFailed, "anyFailedTests", anyFailedTests, "stepIsReady", stepIsReady, "deadlineExceeded", now.After(deadline))
-	bakeHealthModified := r.syncBakeHealthCondition(&rollout, bakeFailed, bakeMessage)
+	bakeHealthModified := r.syncBakeHealthCondition(&rollout, bakeFailed, bakeMessage, retryCutoff)
 	if anyFailedTests {
 		log.Info("Tests failed for step, setting Stalled condition", "step", currentStepIndex)
 		message := fmt.Sprintf("Rollout tests failed for current step (test %s, step %d)", failedTestName, currentStepIndex)
@@ -783,8 +783,11 @@ func (r *RolloutStepGateReconciler) clearStalledCondition(rollout *kruiserollout
 // When failed=true, sets Status=False with the provided message.
 // When failed=false, sets Status=True (healthy/absent-by-default is not used here
 // so monitors always see a definitive value).
+// A matching False that transitioned at or before retryCutoff is stamped again:
+// the retry reset the bake, so the failure is new, and the RolloutTest
+// controller ignores a False older than the retry.
 // Returns true if the condition was modified and a status update is needed.
-func (r *RolloutStepGateReconciler) syncBakeHealthCondition(rollout *kruiserolloutv1beta1.Rollout, failed bool, message string) bool {
+func (r *RolloutStepGateReconciler) syncBakeHealthCondition(rollout *kruiserolloutv1beta1.Rollout, failed bool, message string, retryCutoff *metav1.Time) bool {
 	now := metav1.Now()
 	status := corev1.ConditionTrue
 	reason := "BakeHealthy"
@@ -797,7 +800,8 @@ func (r *RolloutStepGateReconciler) syncBakeHealthCondition(rollout *kruiserollo
 	for i := range rollout.Status.Conditions {
 		if rollout.Status.Conditions[i].Type == kuberikBakeHealthyConditionType {
 			if rollout.Status.Conditions[i].Status == status &&
-				rollout.Status.Conditions[i].Message == msg {
+				rollout.Status.Conditions[i].Message == msg &&
+				!(failed && conditionAtOrBefore(rollout, kuberikBakeHealthyConditionType, corev1.ConditionFalse, retryCutoff)) {
 				return false
 			}
 			rollout.Status.Conditions[i].Status = status
@@ -918,14 +922,20 @@ func (r *RolloutStepGateReconciler) stalledBefore(rollout *kruiserolloutv1beta1.
 // the RolloutTest reconciler can apply the same stale-Stalled guard without
 // duplicating the condition-scanning logic.
 func stalledBefore(rollout *kruiserolloutv1beta1.Rollout, cutoff *metav1.Time) bool {
+	return conditionAtOrBefore(rollout, kruiserolloutv1beta1.RolloutConditionType("Stalled"), corev1.ConditionTrue, cutoff)
+}
+
+// conditionAtOrBefore reports whether the Kruise Rollout has a condition of the
+// given type and status that transitioned at or before cutoff.
+func conditionAtOrBefore(rollout *kruiserolloutv1beta1.Rollout, condType kruiserolloutv1beta1.RolloutConditionType, status corev1.ConditionStatus, cutoff *metav1.Time) bool {
 	if cutoff == nil {
 		return false
 	}
 	for _, c := range rollout.Status.Conditions {
-		if c.Type == kruiserolloutv1beta1.RolloutConditionType("Stalled") && c.Status == corev1.ConditionTrue {
-			// Use <= (not strict <): a stall that happened in the same wall-clock
-			// second as the retry is still a pre-retry stall — the user is retrying
-			// to escape from that state.
+		if c.Type == condType && c.Status == status {
+			// Use <= (not strict <): a transition in the same wall-clock second as
+			// the retry still predates it — the user is retrying to escape from
+			// that state.
 			return !cutoff.Time.Before(c.LastTransitionTime.Time)
 		}
 	}

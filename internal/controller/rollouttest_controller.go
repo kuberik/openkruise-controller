@@ -114,7 +114,7 @@ func (r *RolloutTestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// Check if rollout has moved to a different step (manually approved) or is stalled
 		// If CurrentStepIndex is no longer at the RolloutTest's StepIndex, or Rollout is Stalled, cancel the job
 		isStalled, stallReason := r.isRolloutStalled(&rollout)
-		bakeFailed := r.isBakeFailed(&rollout)
+		bakeFailed := r.isFreshBakeFailure(ctx, &rollout)
 		// If stalled because a RolloutTest failed, do NOT cancel the job — the test
 		// failure is the meaningful result and must be preserved as Failed. This holds
 		// even when the bake has also failed: a broken deployment commonly fails both
@@ -343,11 +343,10 @@ func (r *RolloutTestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if rollout.Status.CurrentStepIndex == rolloutTest.Spec.StepIndex {
 		// Check if rollout is stalled
 		isStalled, stallReason := r.isRolloutStalled(&rollout)
-		// Block job creation when kuberik bake has failed. Unlike the Stalled
-		// condition, KuberikBakeHealthy=False does not use the retry/kstatus
-		// machinery, so there is no stale-guard or phase cancellation needed —
-		// just skip and requeue until bake is resolved or a new canary appears.
-		if !isStalled && r.isBakeFailed(&rollout) {
+		// Block job creation when kuberik bake has failed: skip and requeue until
+		// the bake is resolved, a retry postdates the failure, or a new canary
+		// appears.
+		if !isStalled && r.isFreshBakeFailure(ctx, &rollout) {
 			log.Info("Kuberik rollout bake failed, not creating Job", "step", rolloutTest.Spec.StepIndex)
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 		}
@@ -693,12 +692,31 @@ func (r *RolloutTestReconciler) lookupKuberikRetryCutoff(ctx context.Context, ro
 // it explicitly here instead of relying on isRolloutStalled.
 func (r *RolloutTestReconciler) isBakeFailed(rollout *kruiserolloutv1beta1.Rollout) bool {
 	for _, condition := range rollout.Status.Conditions {
-		if condition.Type == kruiserolloutv1beta1.RolloutConditionType("KuberikBakeHealthy") &&
+		if condition.Type == kuberikBakeHealthyConditionType &&
 			condition.Status == corev1.ConditionFalse {
 			return true
 		}
 	}
 	return false
+}
+
+// isFreshBakeFailure is isBakeFailed with the same retry guard as Stalled: a
+// KuberikBakeHealthy=False that transitioned at or before the latest retry is
+// stale. The stepgate flips it to True once it sees the retry, but the Kruise
+// controller rewrites the whole Rollout status from its own snapshot and can put
+// the old False back for a moment; cancelling the retried test on it makes the
+// retry fail again.
+func (r *RolloutTestReconciler) isFreshBakeFailure(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout) bool {
+	if !r.isBakeFailed(rollout) {
+		return false
+	}
+	retryCutoff := r.lookupKuberikRetryCutoff(ctx, rollout)
+	if conditionAtOrBefore(rollout, kuberikBakeHealthyConditionType, corev1.ConditionFalse, retryCutoff) {
+		logf.FromContext(ctx).Info("Kuberik bake failure predates retry, ignoring it",
+			"retryCutoff", retryCutoff.Format(time.RFC3339))
+		return false
+	}
+	return true
 }
 
 // isRolloutStalled checks if the rollout is in a stalled state
