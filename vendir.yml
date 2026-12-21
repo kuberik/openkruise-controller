@@ -6,7 +6,7 @@ directories:
   contents:
   - path: rollouts.kruise.io_rollouts.yaml
     http:
-      url: https://raw.githubusercontent.com/openkruise/rollouts/refs/tags/v0.6.2/config/crd/bases/rollouts.kruise.io_rollouts.yaml
+      url: https://raw.githubusercontent.com/kuberik/rollouts/d7fa67d6ef7bf1101b23281e8dba7a4b41527c50/config/crd/bases/rollouts.kruise.io_rollouts.yaml
   - path: kustomize.toolkit.fluxcd.io_kustomizations.yaml
     http:
       url: https://raw.githubusercontent.com/fluxcd/kustomize-controller/refs/tags/v1.10.2/config/crd/bases/kustomize.toolkit.fluxcd.io_kustomizations.yaml
