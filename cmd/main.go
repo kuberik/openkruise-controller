@@ -195,10 +195,28 @@ func main() {
 	}
 
 	if err := (&controller.RolloutStepGateReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorderFor("rolloutstepgate"), //nolint:staticcheck // SA1019
+		Reader:   mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "RolloutStepGate")
+		os.Exit(1)
+	}
+	if err := (&controller.RolloutReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Reader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "BatchLabel")
+		os.Exit(1)
+	}
+	if err := (&controller.RolloutStepCheckReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Reader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "RolloutStepCheck")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

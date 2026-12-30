@@ -22,6 +22,9 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the openkruise-controller itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
+- rolloutstepcheck_admin_role.yaml
+- rolloutstepcheck_editor_role.yaml
+- rolloutstepcheck_viewer_role.yaml
 - rollouttest_admin_role.yaml
 - rollouttest_editor_role.yaml
 - rollouttest_viewer_role.yaml

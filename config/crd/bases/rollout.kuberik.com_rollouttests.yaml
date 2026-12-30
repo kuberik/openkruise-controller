@@ -9485,11 +9485,24 @@ spec:
               jobName:
                 description: JobName is the name of the Job created for this test
                 type: string
+              observedAttempt:
+                description: |-
+                  ObservedAttempt is the attempt of that deployment (history[0].attempt of the kuberik Rollout) the test was last
+                  reset or run for. A different current attempt resets the test and runs it again.
+                format: int64
+                type: integer
               observedCanaryRevision:
                 description: |-
                   ObservedCanaryRevision is the canaryRevision from the Rollout that the current job was created for.
                   When the canaryRevision changes, it indicates a new rollout and the old job should be deleted.
                 type: string
+              observedDeployment:
+                description: |-
+                  ObservedDeployment is the deployment (history[0].id of the kuberik Rollout) the test was last reset or
+                  run for. A try is the pair (observedDeployment, observedAttempt): the attempt alone restarts at 1 with
+                  every deployment.
+                format: int64
+                type: integer
               phase:
                 description: Phase represents the current phase of the RolloutTest
                 enum:

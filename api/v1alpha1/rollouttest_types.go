@@ -101,6 +101,17 @@ type RolloutTestStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// ObservedAttempt is the attempt of that deployment (history[0].attempt of the kuberik Rollout) the test was last
+	// reset or run for. A different current attempt resets the test and runs it again.
+	// +optional
+	ObservedAttempt int64 `json:"observedAttempt,omitempty"`
+
+	// ObservedDeployment is the deployment (history[0].id of the kuberik Rollout) the test was last reset or
+	// run for. A try is the pair (observedDeployment, observedAttempt): the attempt alone restarts at 1 with
+	// every deployment.
+	// +optional
+	ObservedDeployment int64 `json:"observedDeployment,omitempty"`
+
 	// ObservedCanaryRevision is the canaryRevision from the Rollout that the current job was created for.
 	// When the canaryRevision changes, it indicates a new rollout and the old job should be deleted.
 	// +optional

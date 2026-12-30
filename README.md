@@ -4,6 +4,38 @@
 ## Description
 // TODO(user): An in-depth paragraph about your project and overview of use
 
+## When a paused step continues
+
+Kruise pauses a canary step (`pause: {}` or `pause: {duration: ...}`). The step gate continues
+a paused step only when the user configured something for that step and all of it is satisfied:
+
+- a `RolloutTest` for the step: it passed (Succeeded or Skipped) for the current deploy attempt;
+- a `RolloutStepCheck` for the step, or a pod check the kuberik Rollout selects that names the
+  step's Kruise batch label: it is Baked;
+- the legacy `rollout.kuberik.io/step-N-bake-time` / `step-N-ready-timeout` annotations, which
+  keep their meaning (a step check of the same step is one more thing they wait for).
+
+A step with none of them is left alone: nothing is approved and nothing is written to the Kruise
+Rollout. A person continues it (the dashboard's continue, or `kubectl-kruise`), or Kruise's own
+`pause.duration` does. This holds for the last step too: Kruise completes a last step that has no
+pause without the gate, and a last step that does pause is gated like any other. A failing
+check or RolloutTest, and a failed kuberik Rollout, still stall the step while it waits. An
+AutoRollback deploy continues a paused step as soon as it pauses, configured or not.
+
+## Kruise's batch label
+
+Once a Kruise Rollout is idle (phase Healthy or Disabled) the controller removes
+`rollouts.kruise.io/rollout-batch-id` from the pods its workload owns, and nothing else
+(`rollouts.kruise.io/rollout-id` stays). A last step that is Completed is not idle: the
+workload may still be rolling out. Pods are never touched while a canary runs, because
+Kruise puts the label back. A pod is the workload's when its controller chain leads to it
+(Pod, then ReplicaSet, then Deployment; or the StatefulSet, DaemonSet or CloneSet
+directly), never by label selector alone, since two workloads of a namespace may have
+overlapping selectors. The workload kinds are Deployment, StatefulSet and DaemonSet
+(apps) and CloneSet, StatefulSet and DaemonSet (apps.kruise.io); a Kruise Rollout for
+another kind is left alone. Kruise's optional RolloutHistory reads the batch label after a
+rollout; where it is used it will no longer find the label on the pods.
+
 ## Getting Started
 
 ### Prerequisites
