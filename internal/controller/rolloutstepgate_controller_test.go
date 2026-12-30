@@ -1239,7 +1239,7 @@ var _ = Describe("RolloutStepGate Controller", func() {
 					Namespace: namespace,
 				},
 				Spec: kuberikrolloutv1alpha1.RolloutSpec{
-					ReleasesImagePolicy: corev1.LocalObjectReference{
+					ReleasesImagePolicy: corev1.LocalObjectReference{ //nolint:staticcheck // SA1019
 						Name: "test-image-policy",
 					},
 				},
@@ -1256,7 +1256,7 @@ var _ = Describe("RolloutStepGate Controller", func() {
 						Version: kuberikrolloutv1alpha1.VersionInfo{
 							Tag: "v1.0.0",
 						},
-						Timestamp:  metav1.Now(),
+						Timestamp:  metav1.NewTime(time.Now().Add(-time.Minute)),
 						BakeStatus: &failedStatus,
 					},
 				},

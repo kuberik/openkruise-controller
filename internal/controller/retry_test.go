@@ -76,7 +76,7 @@ func newRetryFixture(ctx context.Context) *retryFixture {
 	kuberikRollout := &kuberikrolloutv1alpha1.Rollout{
 		ObjectMeta: metav1.ObjectMeta{Name: "app-rollout", Namespace: ns.Name},
 		Spec: kuberikrolloutv1alpha1.RolloutSpec{
-			ReleasesImagePolicy: corev1.LocalObjectReference{Name: "ignored"},
+			ReleasesImagePolicy: corev1.LocalObjectReference{Name: "ignored"}, //nolint:staticcheck // SA1019
 		},
 	}
 	Expect(k8sClient.Create(ctx, kuberikRollout)).To(Succeed())

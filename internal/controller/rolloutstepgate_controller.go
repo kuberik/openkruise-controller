@@ -19,26 +19,37 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	k8sptr "k8s.io/utils/ptr"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	rolloutv1alpha1 "github.com/kuberik/openkruise-controller/api/v1alpha1"
 	kuberikrolloutv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	kruiserolloutv1beta1 "github.com/openkruise/kruise-rollout-api/rollouts/v1beta1"
 )
 
@@ -68,12 +79,75 @@ const (
 type RolloutStepGateReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Recorder emits the StallPending event; nil emits none.
+	Recorder record.EventRecorder
+	// Reader reads the kuberik Rollout live, just before a stall is written (the manager's
+	// API reader); nil uses Client, which is what tests without a manager use.
+	Reader client.Reader
+}
+
+func (r *RolloutStepGateReconciler) reader() client.Reader {
+	if r.Reader != nil {
+		return r.Reader
+	}
+	return r.Client
+}
+
+// attemptCutoff is when the kuberik Rollout's current attempt began: the deploy, or the
+// retry that followed it. The same instant its bake judges every check against.
+func attemptCutoff(kr *kuberikrolloutv1alpha1.Rollout) time.Time {
+	if kr == nil || len(kr.Status.History) == 0 {
+		return time.Time{}
+	}
+	h := kr.Status.History[0]
+	cutoff := h.Timestamp.Time
+	if h.LastRetryTimestamp != nil && h.LastRetryTimestamp.After(cutoff) {
+		cutoff = h.LastRetryTimestamp.Time
+	}
+	return cutoff
+}
+
+// attemptMoved says whether the kuberik Rollout is no longer at the attempt the gate
+// read: another deploy or a retry was written since.
+func attemptMoved(read, live *kuberikrolloutv1alpha1.Rollout) bool {
+	if len(read.Status.History) == 0 || len(live.Status.History) == 0 {
+		return len(read.Status.History) != len(live.Status.History)
+	}
+	a, b := read.Status.History[0], live.Status.History[0]
+	return a.Attempt != b.Attempt || !sameID(a.ID, b.ID) || !a.Timestamp.Equal(&b.Timestamp) ||
+		(a.LastRetryTimestamp == nil) != (b.LastRetryTimestamp == nil) ||
+		(a.LastRetryTimestamp != nil && !a.LastRetryTimestamp.Equal(b.LastRetryTimestamp))
+}
+
+func sameID(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// causalStall is the transition time of a stall written for evidence that belongs to the
+// kuberik Rollout's current attempt: the evidence's own time, but never at or before the
+// attempt's cutoff, since evidence labelled with attempt N happened after attempt N began
+// and a reader compares the stamp with that cutoff strictly (a failure in the same second
+// as the cutoff would otherwise wait for the 10 minute default). Never the clock.
+func causalStall(evidence time.Time, cutoff time.Time) *metav1.Time {
+	at := evidence
+	if floor := cutoff.Add(time.Second); at.Before(floor) {
+		at = floor
+	}
+	t := metav1.NewTime(at)
+	return &t
 }
 
 // +kubebuilder:rbac:groups=rollouts.kruise.io,resources=rollouts,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=rollouts.kruise.io,resources=rollouts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=rollout.kuberik.com,resources=rollouttests,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kuberik.com,resources=rollouts,verbs=get;list;watch;patch;update
+// +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=kuberik.com,resources=resourcehealthchecks,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kustomize.toolkit.fluxcd.io,resources=kustomizations,verbs=get;list;watch
 // +kubebuilder:rbac:groups=source.toolkit.fluxcd.io,resources=ocirepositories,verbs=get;list;watch
 
@@ -100,6 +174,20 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// "Completed" means the final step finished; "Healthy" means the whole rollout
 	// succeeded. Neither state should trigger the timeout machinery.
 	currentStepState := rollout.Status.CanaryStatus.CurrentStepState
+	// A last step that is Completed is not a finished canary: the workload may still be
+	// rolling out (phase not Healthy yet), and pods that start crashing then must still
+	// fail the checks of every step. A kuberik-managed Kruise Rollout keeps being
+	// judged until Kruise reports Healthy.
+	if !canaryFinished(&rollout) && currentStepState == kruiserolloutv1beta1.CanaryStepStateCompleted {
+		kr, err := findKuberikRollout(ctx, r.Client, &rollout, r.findKuberikRolloutForKustomization)
+		if err != nil {
+			log.Error(err, "failed to resolve the kuberik Rollout")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+		if _, ok := currentTry(kr); ok && !r.hasLegacyStepTimers(&rollout, currentStepIndex) {
+			return r.reconcileFromChecks(ctx, &rollout, kr)
+		}
+	}
 	if rollout.Status.Phase == kruiserolloutv1beta1.RolloutPhaseHealthy || currentStepState == kruiserolloutv1beta1.CanaryStepStateCompleted {
 		if r.clearStalledCondition(&rollout) {
 			log.Info("Clearing Stalled condition on completed/healthy rollout",
@@ -136,6 +224,18 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				break
 			}
 		}
+	}
+
+	// A kuberik Rollout that manages this Kruise Rollout decides the step through
+	// its selected checks and the attempt it publishes. Read it once; everything
+	// below comes from this copy.
+	kr, err := findKuberikRollout(ctx, r.Client, &rollout, r.findKuberikRolloutForKustomization)
+	if err != nil {
+		log.Error(err, "failed to resolve the kuberik Rollout")
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+	}
+	if _, ok := currentTry(kr); ok && !r.hasLegacyStepTimers(&rollout, currentStepIndex) {
+		return r.reconcileFromChecks(ctx, &rollout, kr)
 	}
 
 	// Check kuberik rollout bake status
@@ -341,6 +441,15 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	} else {
 		allPassed, anyFailedTests, failedTestName = r.evaluateTests(relevantTests, retryCutoff)
 	}
+	// A step check of this step (a RolloutStepCheck, or a pod check the kuberik Rollout selects
+	// that names the batch) is one more thing the legacy timers wait for.
+	if attempt, ok := currentTry(kr); ok && allPassed && !anyFailedTests {
+		v, err := r.stepVerdict(ctx, &rollout, kr, currentRevision, attempt, false, currentStepIndex)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+		allPassed = allPassed && v.allBaked && v.invalidSelector == ""
+	}
 	anyFailed := anyFailedTests || bakeFailed
 
 	now := time.Now()
@@ -446,7 +555,7 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if anyFailedTests {
 		log.Info("Tests failed for step, setting Stalled condition", "step", currentStepIndex)
 		message := fmt.Sprintf("Rollout tests failed for current step (test %s, step %d)", failedTestName, currentStepIndex)
-		stalledModified, err := r.setStalledCondition(ctx, &rollout, currentStepIndex, "RolloutTestFailed", message)
+		stalledModified, err := r.setStalledCondition(ctx, &rollout, currentStepIndex, reasonRolloutTestFailed, message, nil)
 		if err != nil {
 			log.Error(err, "failed to set Stalled condition (annotation cleanup)")
 			return ctrl.Result{}, err
@@ -460,7 +569,7 @@ func (r *RolloutStepGateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	} else if !stepIsReady && !bakeFailed && now.After(deadline) {
 		log.Info("Step ready-timeout exceeded, keeping paused", "step", currentStepIndex, "deadline", deadline)
 		message := fmt.Sprintf("Step %d step-ready-timeout (%v) exceeded at %v for canary %s. Rollout is paused and requires manual intervention.", currentStepIndex, readyTimeout, deadline.Format(time.RFC3339), currentRevision)
-		stalledModified, err := r.setStalledCondition(ctx, &rollout, currentStepIndex, "StepReadyTimeoutExceeded", message)
+		stalledModified, err := r.setStalledCondition(ctx, &rollout, currentStepIndex, "StepReadyTimeoutExceeded", message, nil)
 		if err != nil {
 			log.Error(err, "failed to set Stalled condition (annotation cleanup)")
 			return ctrl.Result{}, err
@@ -763,7 +872,12 @@ func (r *RolloutStepGateReconciler) clearStalledCondition(rollout *kruiserollout
 		return false
 	}
 
-	// Update the condition to False
+	clearStalledConditionIn(rollout)
+	return true
+}
+
+// clearStalledConditionIn sets the Stalled condition to False.
+func clearStalledConditionIn(rollout *kruiserolloutv1beta1.Rollout) {
 	now := metav1.Now()
 	for i := range rollout.Status.Conditions {
 		if rollout.Status.Conditions[i].Type == kruiserolloutv1beta1.RolloutConditionType("Stalled") {
@@ -775,8 +889,6 @@ func (r *RolloutStepGateReconciler) clearStalledCondition(rollout *kruiserollout
 			break
 		}
 	}
-
-	return true
 }
 
 // syncBakeHealthCondition updates the KuberikBakeHealthy condition in-memory.
@@ -1267,7 +1379,7 @@ func findKuberikRolloutForKustomization(ctx context.Context, c client.Client, ku
 // Returns true if the condition was modified, false otherwise.
 // setStalledCondition sets the Stalled condition on the Rollout and clears ready-at annotation
 // Returns true if the condition was changed or added
-func (r *RolloutStepGateReconciler) setStalledCondition(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, stepIndex int32, reason, message string) (bool, error) {
+func (r *RolloutStepGateReconciler) setStalledCondition(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, stepIndex int32, reason, message string, at *metav1.Time) (bool, error) {
 	// First, explicitly clear the ready-at annotation since the rollout is stalled
 	readyAtKey := fmt.Sprintf(internalAnnotationStepReadyAtPrefix, stepIndex)
 	if _, exists := rollout.Annotations[readyAtKey]; exists {
@@ -1286,6 +1398,11 @@ func (r *RolloutStepGateReconciler) setStalledCondition(ctx context.Context, rol
 	}
 
 	now := metav1.Now()
+	if at != nil && !at.IsZero() && !at.After(now.Time) {
+		// The time of the failure the stall reports, not the time it was noticed: a
+		// reader of this condition takes it for the error time.
+		now = *at
+	}
 	modified := false
 
 	// Find and update existing condition or add new one
@@ -1337,7 +1454,43 @@ func (r *RolloutStepGateReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&kuberikrolloutv1alpha1.Rollout{},
 			handler.EnqueueRequestsFromMapFunc(r.findKruiseRolloutsForKuberikRollout),
 		).
+		// A check appearing, going away or changing labels can change the gate warning;
+		// its status writes (every evaluation) are not looked at.
+		Watches(
+			&kuberikrolloutv1alpha1.HealthCheck{},
+			handler.EnqueueRequestsFromMapFunc(r.findKruiseRolloutsForHealthCheck),
+			builder.WithPredicates(predicate.Funcs{
+				UpdateFunc: func(e event.UpdateEvent) bool {
+					return !reflect.DeepEqual(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+				},
+			}),
+		).
+		// A RolloutStepCheck appearing, going away or changing status (its HealthCheck was
+		// generated, its step is out of range) decides what gates a step.
+		Watches(
+			&rolloutv1alpha1.RolloutStepCheck{},
+			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+				c := o.(*rolloutv1alpha1.RolloutStepCheck)
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: c.Namespace, Name: c.Spec.RolloutName}}}
+			}),
+		).
 		Complete(r)
+}
+
+// findKruiseRolloutsForHealthCheck enqueues the Kruise Rollouts of the check's
+// namespace that carry the step-check annotation or a gate warning.
+func (r *RolloutStepGateReconciler) findKruiseRolloutsForHealthCheck(ctx context.Context, o client.Object) []reconcile.Request {
+	var list kruiserolloutv1beta1.RolloutList
+	if err := r.List(ctx, &list, client.InNamespace(o.GetNamespace())); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for _, ro := range list.Items {
+		if ro.Name == o.GetLabels()[rolloutv1alpha1.StepCheckRolloutLabel] {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&ro)})
+		}
+	}
+	return out
 }
 
 // findRolloutsForRolloutTest finds Rollouts that should be reconciled when a RolloutTest changes
@@ -1430,4 +1583,737 @@ func (r *RolloutStepGateReconciler) findKruiseRolloutsForKuberikRollout(ctx cont
 	}
 
 	return requests
+}
+
+// stalledReasonBakeFailed is the Stalled reason set when a gating check failed.
+const stalledReasonBakeFailed = "BakeCheckFailed"
+
+// stalledReasonRolloutFailed is the Stalled reason set when the kuberik Rollout's
+// current attempt has failed its bake.
+const stalledReasonRolloutFailed = "RolloutFailed"
+
+// stalledReasonInvalidSelector is the Stalled reason set when the kuberik Rollout's
+// healthCheckSelector (or its namespaceSelector) cannot be parsed.
+const stalledReasonInvalidSelector = "InvalidHealthCheckSelector"
+
+// batchIDLabel is the label Kruise puts on the pods of a canary batch (the step
+// they came in with). A pod check whose selector names it gates only that step.
+const batchIDLabel = "rollouts.kruise.io/rollout-batch-id"
+
+// bakePercentAnnotation latches spec.patches.bakePercent for a canary revision:
+// "<revision>@<percent>", percent 0 meaning the release is not a patch (or the
+// Rollout has no percent). It is read once, when the revision is first seen, so
+// a spec change or a later history entry cannot change a canary in flight.
+const bakePercentAnnotation = "internal.rollout.kuberik.io/bake-percent"
+
+// unconfiguredStepPoll is how often a paused step with nothing configured to continue it is
+// looked at again.
+const unconfiguredStepPoll = 30 * time.Second
+
+// reconcileFromChecks is the step gate when a kuberik Rollout manages the Kruise
+// Rollout. It keeps no bake state of its own: the health history is in the checks'
+// status and pkg/bake decides. The cutoff of step N is when its scale-up began:
+// the gate's own record of when it let step N-1 continue (stepContinuedAnnotation),
+// or, for step 1, when it first saw the step (stepSeenAt). The gating checks of step N
+// are those of gatingChecks: the generated checks of the RolloutStepChecks of the Kruise
+// Rollout, and the pod checks the kuberik Rollout selects that name batch N (the label
+// rollouts.kruise.io/rollout-batch-id). A Deployment-level check, which is Pending while
+// Kruise holds the Deployment, never blocks a step. A check that observes nothing
+// (bake.Result.NotApplicable) is not Baked: it never lets the current step continue. A paused step continues
+// when
+//
+//	(a) every RolloutTest of this step has passed (Succeeded or Skipped) at the
+//	    current attempt, and
+//	(b) every gating check is Baked per bake.Evaluate: Healthy, evaluated after
+//	    the cutoff, and Healthy for its bake length counted from max(healthySince,
+//	    cutoff): a Pending reading stops nothing, a real change in what the check
+//	    observes (a new pod, a restart) restarts it; the length scaled by
+//	    bakePercent for a patch.
+//
+// A step continues only when something was configured for it and is satisfied: at least
+// one RolloutTest or gating check, and then all of them ((a) and (b) both). A step with
+// neither (a traffic-only step) is never continued here: a human continues it, or
+// Kruise's own pause duration does. A Failed gating check, or a failed RolloutTest, stalls
+// the Rollout (BakeCheckFailed, RolloutTestFailed); a failed check is judged
+// continuously (every stepCheckPoll while a canary runs), for the current step and
+// the earlier ones, each against its own scale-up start. An AutoRollback attempt
+// continues as soon as Kruise pauses, configured or not (a rollback is never gated). A kuberik Rollout whose current attempt has
+// Failed stalls the step (RolloutFailed) whatever autoRollback says, and an invalid
+// healthCheckSelector stalls it (InvalidHealthCheckSelector). Stalled and KuberikBakeHealthy are only
+// written here, never used as inputs.
+//
+//nolint:gocyclo // the decision table of one step: failure, hold, tests, checks, approval, in that order
+func (r *RolloutStepGateReconciler) reconcileFromChecks(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, kr *kuberikrolloutv1alpha1.Rollout) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	step := rollout.Status.CanaryStatus.CurrentStepIndex
+	revision := rollout.Status.CanaryStatus.CanaryRevision
+	attempt, _ := currentTry(kr)
+	autoRollback := kr.Status.History[0].DeployKind == kuberikrolloutv1alpha1.DeployKindAutoRollback
+
+	tests, err := r.listRolloutTests(ctx, rollout.Namespace, rollout.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	testsPassed, failedTest := true, ""
+	hasTests := false
+	var failedTestAt time.Time
+	for i := range tests {
+		t := &tests[i]
+		if t.Spec.StepIndex != step {
+			continue
+		}
+		hasTests = true
+		switch {
+		case observedTry(t) != attempt:
+			testsPassed = false // not yet reset for this attempt
+		case t.Status.Phase == rolloutv1alpha1.RolloutTestPhaseFailed || t.Status.Phase == rolloutv1alpha1.RolloutTestPhaseCancelled:
+			testsPassed = false
+			if failedTest == "" {
+				failedTest = t.Name
+				for _, c := range t.Status.Conditions {
+					if c.Type == "Failed" && c.Status == metav1.ConditionTrue {
+						failedTestAt = c.LastTransitionTime.Time
+					}
+				}
+			}
+		case t.Status.Phase != rolloutv1alpha1.RolloutTestPhaseSucceeded && t.Status.Phase != rolloutv1alpha1.RolloutTestPhaseSkipped:
+			testsPassed = false
+		}
+	}
+
+	// The retry-mode annotation applies to the first attempt bump after the
+	// attempt that was current when it was first seen (recorded in
+	// retryModeSeenAnnotation). It is cleared only when the retry annotation is
+	// gone, the attempt is past the recorded one, and every RolloutTest of this
+	// Kruise Rollout is Skipped at an attempt past it too. Correct by construction
+	// for either order of mode and retry, and for tests already Skipped by an
+	// earlier retry: those are at an attempt not greater than the record.
+	if _, has := kr.Annotations[rolloutv1alpha1.RetryModeAnnotation]; has {
+		seen, recorded := retryModeSeenTry(kr)
+		if !recorded {
+			if err := recordRetryModeSeen(ctx, r.Client, kr, attempt, true); err != nil {
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+			}
+		} else if _, retryPending := kr.Annotations[kuberikrolloutv1alpha1.RetryAnnotation]; !retryPending && seen.Less(attempt) {
+			done := true
+			for i := range tests {
+				if !seen.Less(observedTry(&tests[i])) || tests[i].Status.Phase != rolloutv1alpha1.RolloutTestPhaseSkipped {
+					done = false
+				}
+			}
+			if done {
+				if err := clearRetryMode(ctx, r.Client, kr); err != nil {
+					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+				}
+			}
+		}
+	} else if _, stale := kr.Annotations[retryModeSeenAnnotation]; stale {
+		if err := clearRetryMode(ctx, r.Client, kr); err != nil {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+	}
+
+	// The gating checks. A failure is judged continuously for the current canary
+	// revision and attempt, on the current step and the earlier ones (a crash during
+	// a step's scale-up does not wait for the step to pause); whether a step may
+	// continue is decided only while it is paused and the tests are not what holds it.
+	// The cutoff of a step is when its scale-up began: the gate's own record of when
+	// it let the previous step continue, or, for step 1 (or when that record is
+	// missing), when it first saw the step. Errors during the ramp are then part of
+	// the step, not before it.
+	v, err := r.stepVerdict(ctx, rollout, kr, revision, attempt, autoRollback, step)
+	if err != nil {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+	}
+	paused, krFailed, invalidSelector := v.paused, v.krFailed, v.invalidSelector
+	failedCheck, failedCheckName, allBaked, wait := v.failedCheck, v.failedCheckName, v.allBaked, v.wait
+
+	failed, stalledReason, message := false, "", ""
+	switch {
+	case failedCheck != nil:
+		failed, stalledReason = true, stalledReasonBakeFailed
+		message = fmt.Sprintf("Health check %s failed for canary %s %s (%s). Rollout is paused and requires manual intervention.",
+			failedCheckName, revision, attemptMarker(attempt), failedCheck.Reason)
+	case krFailed:
+		// The kuberik Rollout has failed this attempt (its cutoff is the deploy, so it
+		// saw errors the step's own cutoff may not): never continue, whatever
+		// autoRollback says.
+		failed, stalledReason = true, stalledReasonRolloutFailed
+		message = fmt.Sprintf("Rollout %s failed its bake for canary %s %s. Rollout is paused and requires manual intervention.",
+			kr.Name, revision, attemptMarker(attempt))
+	case invalidSelector != "" && strings.HasPrefix(invalidSelector, "RolloutStepCheck "):
+		failed, stalledReason = true, stalledReasonStepCheckUnavailable
+		message = fmt.Sprintf("%s, so step %d cannot be gated. Rollout is paused until it is.", invalidSelector, step)
+	case invalidSelector != "":
+		failed, stalledReason = true, stalledReasonInvalidSelector
+		message = fmt.Sprintf("Rollout %s has an invalid healthCheckSelector (%s), so the step cannot be gated. Rollout is paused and requires manual intervention.",
+			kr.Name, invalidSelector)
+	case failedTest != "":
+		failed, stalledReason = true, reasonRolloutTestFailed
+		message = fmt.Sprintf("Rollout tests failed for current step (test %s, step %d) %s", failedTest, step, attemptMarker(attempt))
+	}
+
+	// A stall is a claim about the attempt the gate read. A retry or a new deploy written
+	// since (the read may be a cache behind, and the pass above took time) makes that claim
+	// someone else's: drop it, the next pass reads the new attempt.
+	if failed {
+		var live kuberikrolloutv1alpha1.Rollout
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(kr), &live); err != nil {
+			log.Error(err, "failed to re-read the kuberik Rollout before stalling")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+		if attemptMoved(kr, &live) {
+			log.Info("The kuberik Rollout moved to another attempt while the gate was deciding, not stalling for the old one")
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+	}
+
+	// The time a stall is stamped with comes from the evidence, never from the clock, and
+	// never from later than the clock: a transition time ahead of now can be read as an
+	// error of an attempt that begins before it (a retry in the same second, another
+	// Rollout deploying through the shared check). When the causal stamp
+	// max(evidence, cutoff + 1s) is still in the future, nothing is written yet: the gate
+	// looks again at that instant.
+	var stallAt *metav1.Time
+	if failed {
+		// A RolloutFailed stall is the echo of the kuberik Rollout's own failure: it is
+		// stamped with that failure's time (the entry's bakeEndTime), never with a read that
+		// may be late, so it can never look like an error of a newer release.
+		switch {
+		case stalledReason == stalledReasonRolloutFailed && len(kr.Status.History) > 0:
+			stallAt = kr.Status.History[0].BakeEndTime
+		case stalledReason == stalledReasonBakeFailed && failedCheck != nil:
+			// The evidence's time: the check's error (or its timeout deadline). The check was
+			// judged against this attempt's step start, so the evidence belongs to the
+			// attempt; it cannot predate its cutoff.
+			stallAt = causalStall(failedCheck.FailedAt, attemptCutoff(kr))
+		case stalledReason == reasonRolloutTestFailed:
+			// A test of the current attempt (ObservedAttempt equals it) finished after the
+			// attempt began.
+			stallAt = causalStall(failedTestAt, attemptCutoff(kr))
+		}
+		if stallAt != nil {
+			if wait := time.Until(stallAt.Time); wait > 0 {
+				// The causal stamp is not reached yet (the evidence is in the attempt's first
+				// second, or a node's clock runs ahead): nothing is written until it is, so the
+				// step stays as it is meanwhile.
+				log.Info("Stall not stamped yet: the causal time is still ahead of the clock", "reason", stalledReason, "stamp", stallAt.Format(time.RFC3339), "wait", wait.String())
+				if r.Recorder != nil {
+					r.Recorder.Eventf(rollout, corev1.EventTypeNormal, "StallPending", "%s: waiting %s for the stamp %s", stalledReason, wait.Round(time.Millisecond), stallAt.Format(time.RFC3339))
+				}
+				return ctrl.Result{RequeueAfter: wait + 20*time.Millisecond}, nil
+			}
+		}
+	}
+
+	// Conditions are outputs only. Any Stalled other than the current attempt's
+	// failure (an earlier attempt's, or one from before the upgrade) is cleared.
+	modified := r.syncBakeHealthCondition(rollout, failedCheck != nil, message)
+	if failed {
+		stalled, err := r.setStalledCondition(ctx, rollout, step, stalledReason, message, stallAt)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		modified = modified || stalled
+	} else if clearStalledWithReason(rollout, "") {
+		modified = true
+	}
+	if modified {
+		if err := r.Status().Update(ctx, rollout); err != nil {
+			log.Error(err, "failed to update Stalled/BakeHealthy conditions from the gating checks")
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		}
+	}
+	if failed {
+		log.Info("Blocking canary progression", "reason", stalledReason)
+		return ctrl.Result{}, nil
+	}
+	if !paused {
+		// Nothing watches the checks: look again while the canary runs, so a failure
+		// during a step's scale-up is found within seconds.
+		if autoRollback {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: stepCheckPoll}, nil
+	}
+	if !autoRollback {
+		if !hasTests && !v.hasStepChecks {
+			// The user configured nothing to continue this step (no RolloutTest, no step
+			// check), so nobody here does: it waits for a human, or for Kruise's own pause
+			// duration. Nothing is written. The poll only notices a check the kuberik
+			// Rollout selects later, which no watch of this controller sees.
+			log.V(1).Info("Step has no RolloutTest and no step check, leaving it paused", "step", step)
+			return ctrl.Result{RequeueAfter: unconfiguredStepPoll}, nil
+		}
+		if !testsPassed {
+			return ctrl.Result{}, nil
+		}
+		if !allBaked {
+			// Wake up when the first gating check could be Baked; the checks' own
+			// evaluations arrive without any event this gate watches.
+			if wait <= 0 || wait > 5*time.Second {
+				wait = 5 * time.Second
+			}
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+	}
+	log.Info("Step may continue, unpausing", "step", step, "autoRollback", autoRollback)
+	// Record when this step was let go: the next step's scale-up begins then.
+	if _, err := r.recordStepNote(ctx, rollout, stepContinuedAnnotation, revision, attempt, step); err != nil {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+	}
+	if err := r.unpauseStep(ctx, rollout, step); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// stepVerdict is what the gating checks of a step say about it.
+type stepVerdict struct {
+	paused bool
+	// krFailed: the kuberik Rollout has failed its current attempt.
+	krFailed bool
+	// invalidSelector is why the checks of the current step cannot be listed.
+	invalidSelector string
+	// failedCheck is the first failed gating check of the current or an earlier step.
+	failedCheck     *bake.Result
+	failedCheckName string
+	// hasStepChecks: at least one check gates the current step.
+	hasStepChecks bool
+	// allBaked: every check gating the current step is Baked; wait is the shortest time
+	// until one of them could be.
+	allBaked bool
+	wait     time.Duration
+}
+
+// stepVerdict judges the gating checks of the current step and, for failures, of the earlier
+// ones, each against its own scale-up start. It records the step's start on the Kruise Rollout.
+func (r *RolloutStepGateReconciler) stepVerdict(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, kr *kuberikrolloutv1alpha1.Rollout, revision string, attempt Try, autoRollback bool, step int32) (stepVerdict, error) {
+	v := stepVerdict{allBaked: true}
+	v.paused = r.isStepPaused(rollout)
+	firstSeen, err := r.stepSeenAt(ctx, rollout, revision, attempt, step)
+	if err != nil {
+		return v, err
+	}
+	seenAt := firstSeen
+	if step > 1 {
+		if t, ok := stepNote(rollout, stepContinuedAnnotation, revision, attempt, step-1); ok && t.Before(seenAt) {
+			seenAt = t
+		}
+	}
+	starts, err := r.recordStepStart(ctx, rollout, revision, attempt, step, seenAt)
+	if err != nil {
+		return v, err
+	}
+	v.krFailed = len(kr.Status.History) > 0 && k8sptr.Deref(kr.Status.History[0].BakeStatus, "") == kuberikrolloutv1alpha1.BakeStatusFailed
+	if !autoRollback {
+		percent, err := r.latchedPercent(ctx, rollout, kr, revision)
+		if err != nil {
+			return v, err
+		}
+		now := time.Now()
+		// The gate also counts a reading fresh when the check's observedRollouts entry for the kuberik
+		// Rollout equals the (deployment, attempt) of the try the gate read (and the status is not the
+		// reset): on a retry the generic reconciler resets the check and the provider's answer may land
+		// before this step's start, with nothing writing the check again, so time alone never turns fresh.
+		reader := &bake.Reader{Namespace: kr.Namespace, Name: kr.Name, DeploymentID: attempt.Deployment, Attempt: attempt.Attempt}
+		for j := int32(1); j <= step; j++ {
+			cutoff := seenAt
+			if j < step {
+				// An earlier step's own scale-up start; before the record existed
+				// (an upgrade mid-canary) the earliest start known.
+				if t, ok := starts[j]; ok {
+					cutoff = t
+				} else {
+					for _, t := range starts {
+						if t.Before(cutoff) {
+							cutoff = t
+						}
+					}
+				}
+			}
+			checks, invalid, err := r.gatingChecks(ctx, rollout, kr, j)
+			if err != nil {
+				return v, err
+			}
+			if j == step {
+				v.invalidSelector = invalid
+				v.hasStepChecks = len(checks) > 0
+			}
+			for i := range checks {
+				hc := &checks[i]
+				res := bake.EvaluateFor(hc.Status, hc.Spec.Bake, cutoff, reader, percent, now)
+				switch {
+				case res.Failed:
+					if v.failedCheck == nil {
+						res := res
+						v.failedCheck, v.failedCheckName = &res, hc.Namespace+"/"+hc.Name
+					}
+				case j == step && !res.Baked:
+					// Includes res.NotApplicable (an empty selection): the Rollout skips such a
+					// check, but for the current step it means the step's pods are not seen yet.
+					v.allBaked = false
+					if res.Remaining > 0 && (v.wait == 0 || res.Remaining < v.wait) {
+						v.wait = res.Remaining
+					}
+				}
+			}
+		}
+	}
+
+	return v, nil
+}
+
+// gatingChecks are the checks that gate a step N. Two sources, nothing else:
+//
+//   - the HealthChecks generated for the RolloutStepChecks of this Kruise Rollout (the
+//     batch of a generated check is its stepIndex), and
+//   - the checks the kuberik Rollout selects (spec.healthCheckSelector) that are pod checks
+//     (a ResourceHealthCheck of kind Pod) whose target selector names batch N by Kruise's
+//     batch label: a hand-written ResourceHealthCheck still works when the Rollout selects it.
+//
+// A check that names another batch, or none, does not gate step N. The union gates. A
+// RolloutStepCheck that cannot be generated is returned as a reason (invalid) and the
+// step stalls with it, as does an invalid healthCheckSelector. A check that observes
+// nothing yet (the pods of the step are not labelled) is not satisfied: the gate waits
+// for it to see them, whatever a Rollout would do with it (bake.Result.NotApplicable).
+func (r *RolloutStepGateReconciler) gatingChecks(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, kr *kuberikrolloutv1alpha1.Rollout, step int32) (checks []kuberikrolloutv1alpha1.HealthCheck, invalid string, err error) {
+	generated, unavailable, gerr := r.generatedStepChecks(ctx, rollout)
+	if gerr != nil {
+		return nil, "", gerr
+	}
+	if unavailable != "" {
+		return nil, unavailable, nil
+	}
+	selected, invalid, err := r.selectedChecks(ctx, kr)
+	if err != nil || invalid != "" {
+		return nil, invalid, err
+	}
+	var candidates []kuberikrolloutv1alpha1.HealthCheck
+	for _, hc := range selected {
+		isPod, _, ok, err := r.podCheckOf(ctx, &hc)
+		if err != nil {
+			return nil, "", err
+		}
+		if ok && isPod {
+			candidates = append(candidates, hc)
+		}
+	}
+	candidates = mergeChecks(candidates, generated)
+	var own []kuberikrolloutv1alpha1.HealthCheck
+	for _, hc := range candidates {
+		_, batch, _, err := r.podCheckOf(ctx, &hc)
+		if err != nil {
+			return nil, "", err
+		}
+		if batch == strconv.Itoa(int(step)) {
+			own = append(own, hc)
+		}
+	}
+	return own, "", nil
+}
+
+// stalledReasonStepCheckUnavailable is the Stalled reason while a RolloutStepCheck of the
+// Kruise Rollout has no usable HealthCheck: a step check that cannot be generated never
+// lets a step pass.
+const stalledReasonStepCheckUnavailable = "StepCheckUnavailable"
+
+// rolloutStepChecks are the RolloutStepChecks of a Kruise Rollout.
+func (r *RolloutStepGateReconciler) rolloutStepChecks(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout) ([]rolloutv1alpha1.RolloutStepCheck, error) {
+	var all rolloutv1alpha1.RolloutStepCheckList
+	if err := r.List(ctx, &all, client.InNamespace(rollout.Namespace)); err != nil {
+		return nil, err
+	}
+	var out []rolloutv1alpha1.RolloutStepCheck
+	for _, c := range all.Items {
+		if c.Spec.RolloutName == rollout.Name {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// generatedStepChecks are the HealthChecks generated for the RolloutStepChecks of the Kruise
+// Rollout (nil when it has none). unavailable is a reason, prefixed "RolloutStepCheck ", when
+// any of them cannot gate: its Ready is not True, or the HealthCheck it names is not there
+// yet. The gate stalls with it rather than let a step pass unchecked.
+func (r *RolloutStepGateReconciler) generatedStepChecks(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout) (checks []kuberikrolloutv1alpha1.HealthCheck, unavailable string, err error) {
+	rscs, err := r.rolloutStepChecks(ctx, rollout)
+	if err != nil || len(rscs) == 0 {
+		return nil, "", err
+	}
+	checks = []kuberikrolloutv1alpha1.HealthCheck{}
+	for i := range rscs {
+		c := &rscs[i]
+		ready := meta.FindStatusCondition(c.Status.Conditions, rolloutv1alpha1.StepCheckReady)
+		switch {
+		case ready == nil:
+			return nil, fmt.Sprintf("RolloutStepCheck %s has no status yet", c.Name), nil
+		case ready.Status != metav1.ConditionTrue:
+			return nil, fmt.Sprintf("RolloutStepCheck %s is not Ready (%s): %s", c.Name, ready.Reason, ready.Message), nil
+		}
+		var hc kuberikrolloutv1alpha1.HealthCheck
+		if err := r.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: c.Status.HealthCheckName}, &hc); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, fmt.Sprintf("RolloutStepCheck %s: HealthCheck %q is not generated yet", c.Name, c.Status.HealthCheckName), nil
+			}
+			return nil, "", err
+		}
+		checks = append(checks, hc)
+	}
+	return checks, "", nil
+}
+
+// mergeChecks is the union of two lists of checks by namespace/name.
+func mergeChecks(a, b []kuberikrolloutv1alpha1.HealthCheck) []kuberikrolloutv1alpha1.HealthCheck {
+	seen := map[string]bool{}
+	for _, c := range a {
+		seen[c.Namespace+"/"+c.Name] = true
+	}
+	for _, c := range b {
+		if !seen[c.Namespace+"/"+c.Name] {
+			a = append(a, c)
+		}
+	}
+	return a
+}
+
+// selectedChecks lists the checks the kuberik Rollout's healthCheckSelector selects.
+func (r *RolloutStepGateReconciler) selectedChecks(ctx context.Context, kr *kuberikrolloutv1alpha1.Rollout) (checks []kuberikrolloutv1alpha1.HealthCheck, invalid string, err error) {
+	sel := kr.Spec.HealthCheckSelector
+	if sel == nil || sel.GetSelector() == nil {
+		return nil, "", nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(sel.GetSelector())
+	if err != nil {
+		return nil, "selector: " + err.Error(), nil
+	}
+	namespaces := []string{kr.Namespace}
+	if nsSel := sel.GetNamespaceSelector(); nsSel != nil {
+		nss, err := metav1.LabelSelectorAsSelector(nsSel)
+		if err != nil {
+			return nil, "namespaceSelector: " + err.Error(), nil
+		}
+		var list corev1.NamespaceList
+		if err := r.List(ctx, &list); err != nil {
+			return nil, "", err
+		}
+		namespaces = nil
+		for _, n := range list.Items {
+			if nss.Matches(labels.Set(n.Labels)) {
+				namespaces = append(namespaces, n.Name)
+			}
+		}
+	}
+	for _, ns := range namespaces {
+		var list kuberikrolloutv1alpha1.HealthCheckList
+		if err := r.List(ctx, &list, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+			return nil, "", err
+		}
+		checks = append(checks, list.Items...)
+	}
+	return checks, "", nil
+}
+
+// podCheckOf says whether a check is a pod check and which Kruise batch it names
+// ("" none). The generated HealthCheck's own labels answer it (target-kind and
+// batch-id, stamped by the ResourceHealthCheck generator); a check without the
+// label falls back to the ResourceHealthCheck its sourceRef names. ok is false for a
+// check that is not made by a ResourceHealthCheck.
+func (r *RolloutStepGateReconciler) podCheckOf(ctx context.Context, hc *kuberikrolloutv1alpha1.HealthCheck) (isPod bool, batch string, ok bool, err error) {
+	if kind, has := hc.Labels[kuberikrolloutv1alpha1.ResourceTargetKindLabel]; has {
+		// A check applied by a Kustomization or HelmRelease is not a kstatus pod check.
+		kstatus := hc.Spec.Class == nil || *hc.Spec.Class == "kstatus"
+		return kind == podKind && kstatus, hc.Labels[kuberikrolloutv1alpha1.ResourceTargetBatchLabel], true, nil
+	}
+	ref := hc.Spec.SourceRef
+	if ref == nil || ref.Kind != "ResourceHealthCheck" {
+		return false, "", false, nil
+	}
+	var rhc kuberikrolloutv1alpha1.ResourceHealthCheck
+	if err := r.Get(ctx, types.NamespacedName{Namespace: hc.Namespace, Name: ref.Name}, &rhc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, "", false, nil
+		}
+		return false, "", false, err
+	}
+	t := rhc.Spec.Target
+	if t.AppliedBy != nil || t.Group != "" || t.Kind != podKind {
+		return false, "", true, nil
+	}
+	if t.Selector != nil {
+		batch = t.Selector.MatchLabels[batchIDLabel]
+	}
+	return true, batch, true, nil
+}
+
+// latchedPercent is spec.patches.bakePercent for a patch, read once per canary
+// revision and kept in an annotation of the Kruise Rollout. nil means no scaling.
+func (r *RolloutStepGateReconciler) latchedPercent(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, kr *kuberikrolloutv1alpha1.Rollout, revision string) (*int32, error) {
+	prefix := revision + "@"
+	if v, ok := rollout.Annotations[bakePercentAnnotation]; ok && strings.HasPrefix(v, prefix) {
+		n, err := strconv.Atoi(strings.TrimPrefix(v, prefix))
+		if err == nil && n > 0 {
+			p := int32(n)
+			return &p, nil
+		}
+		return nil, nil
+	}
+	pct := int32(0)
+	if len(kr.Status.History) > 0 && kr.Status.History[0].Version.Patches != "" && kr.Spec.Patches != nil && kr.Spec.Patches.BakePercent != nil {
+		pct = *kr.Spec.Patches.BakePercent
+	}
+	patch := client.MergeFrom(rollout.DeepCopy())
+	if rollout.Annotations == nil {
+		rollout.Annotations = map[string]string{}
+	}
+	rollout.Annotations[bakePercentAnnotation] = fmt.Sprintf("%s@%d", revision, pct)
+	if err := r.Patch(ctx, rollout, patch); err != nil {
+		return nil, err
+	}
+	if pct == 0 {
+		return nil, nil
+	}
+	return &pct, nil
+}
+
+// stepStartAnnotation records stepSeenAt: when the gate first saw the step
+// paused for a canary revision at an attempt, as "<revision>/<attempt>/<step>@<RFC3339>".
+const stepStartAnnotation = "internal.rollout.kuberik.io/step-start"
+
+// stepStartsAnnotation records the scale-up start of every step of a canary revision
+// and attempt seen so far: "<revision>/<attempt>:<step>@<RFC3339>,<step>@<RFC3339>".
+// The step-start and step-continued notes hold only the newest step, so an earlier
+// step's check could not be judged against its own cutoff without it.
+const stepStartsAnnotation = "internal.rollout.kuberik.io/step-starts"
+
+// stepCheckPoll is how often the gate looks at the checks of a running canary
+// while no step is paused.
+const stepCheckPoll = 10 * time.Second
+
+// stepStarts reads stepStartsAnnotation for exactly this revision and attempt.
+func stepStarts(rollout *kruiserolloutv1beta1.Rollout, revision string, attempt Try) map[int32]time.Time {
+	out := map[int32]time.Time{}
+	prefix := fmt.Sprintf("%s/%s:", revision, attempt)
+	v, ok := rollout.Annotations[stepStartsAnnotation]
+	if !ok || !strings.HasPrefix(v, prefix) {
+		return out
+	}
+	for _, kv := range strings.Split(strings.TrimPrefix(v, prefix), ",") {
+		idx, ts, ok := strings.Cut(kv, "@")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(idx)
+		if err != nil {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+			out[int32(n)] = t
+		}
+	}
+	return out
+}
+
+// recordStepStart records the scale-up start of step once (never moved afterwards)
+// and returns every step start known for this revision and attempt.
+func (r *RolloutStepGateReconciler) recordStepStart(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, revision string, attempt Try, step int32, at time.Time) (map[int32]time.Time, error) {
+	starts := stepStarts(rollout, revision, attempt)
+	if _, ok := starts[step]; ok {
+		return starts, nil
+	}
+	starts[step] = at
+	var steps []int
+	for n := range starts {
+		steps = append(steps, int(n))
+	}
+	sort.Ints(steps)
+	var parts []string
+	for _, n := range steps {
+		parts = append(parts, fmt.Sprintf("%d@%s", n, starts[int32(n)].Format(time.RFC3339Nano)))
+	}
+	patch := client.MergeFrom(rollout.DeepCopy())
+	if rollout.Annotations == nil {
+		rollout.Annotations = map[string]string{}
+	}
+	rollout.Annotations[stepStartsAnnotation] = fmt.Sprintf("%s/%s:%s", revision, attempt, strings.Join(parts, ","))
+	if err := r.Patch(ctx, rollout, patch); err != nil {
+		return nil, err
+	}
+	return starts, nil
+}
+
+// stepContinuedAnnotation records when the gate let a step continue, in the same
+// form: the scale-up of the next step begins then, so it is that step's cutoff.
+const stepContinuedAnnotation = "internal.rollout.kuberik.io/step-continued"
+
+// stepNote reads the time recorded in an annotation for exactly this revision, attempt and step.
+func stepNote(rollout *kruiserolloutv1beta1.Rollout, annotation, revision string, attempt Try, step int32) (time.Time, bool) {
+	prefix := fmt.Sprintf("%s/%s/%d@", revision, attempt, step)
+	if v, ok := rollout.Annotations[annotation]; ok && strings.HasPrefix(v, prefix) {
+		if t, err := time.Parse(time.RFC3339Nano, strings.TrimPrefix(v, prefix)); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// recordStepNote returns the recorded time, recording now when there is none for this step.
+func (r *RolloutStepGateReconciler) recordStepNote(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, annotation, revision string, attempt Try, step int32) (time.Time, error) {
+	if t, ok := stepNote(rollout, annotation, revision, attempt, step); ok {
+		return t, nil
+	}
+	// Whole seconds, like every time a HealthCheck carries.
+	now := time.Now().Truncate(time.Second)
+	patch := client.MergeFrom(rollout.DeepCopy())
+	if rollout.Annotations == nil {
+		rollout.Annotations = map[string]string{}
+	}
+	rollout.Annotations[annotation] = fmt.Sprintf("%s/%s/%d@%s", revision, attempt, step, now.Format(time.RFC3339Nano))
+	if err := r.Patch(ctx, rollout, patch); err != nil {
+		return time.Time{}, err
+	}
+	return now, nil
+}
+
+func (r *RolloutStepGateReconciler) stepSeenAt(ctx context.Context, rollout *kruiserolloutv1beta1.Rollout, revision string, attempt Try, step int32) (time.Time, error) {
+	return r.recordStepNote(ctx, rollout, stepStartAnnotation, revision, attempt, step)
+}
+
+// clearStalledWithReason sets Stalled to False when it is True with the given
+// reason; an empty reason matches any. Nothing but the current try's failure
+// justifies a Stalled, so any other one (including one left from before the
+// upgrade) is cleared.
+func clearStalledWithReason(rollout *kruiserolloutv1beta1.Rollout, reason string) bool {
+	for _, c := range rollout.Status.Conditions {
+		if c.Type == kruiserolloutv1beta1.RolloutConditionType("Stalled") && c.Status == corev1.ConditionTrue && (reason == "" || c.Reason == reason) {
+			clearStalledConditionIn(rollout)
+			return true
+		}
+	}
+	return false
+}
+
+// listRolloutTests lists every RolloutTest aimed at one Kruise Rollout.
+func (r *RolloutStepGateReconciler) listRolloutTests(ctx context.Context, namespace, rolloutName string) ([]rolloutv1alpha1.RolloutTest, error) {
+	var tests rolloutv1alpha1.RolloutTestList
+	if err := r.List(ctx, &tests, client.InNamespace(namespace)); err != nil {
+		return nil, err
+	}
+	var out []rolloutv1alpha1.RolloutTest
+	for _, t := range tests.Items {
+		if t.Spec.RolloutName == rolloutName {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// hasLegacyStepTimers reports whether the Kruise Rollout carries the legacy
+// step-N-bake-time or step-N-ready-timeout annotation for the step. Those timers
+// are the step gate's own (the bake engine no longer reads them), so such a step
+// runs the legacy path, timers and all.
+func (r *RolloutStepGateReconciler) hasLegacyStepTimers(rollout *kruiserolloutv1beta1.Rollout, step int32) bool {
+	return r.getStepAnnotation(rollout, step, annotationStepBakeTimePrefix) != "" ||
+		r.getStepAnnotation(rollout, step, annotationStepReadyTimeoutPrefix) != ""
 }

@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/rollout.kuberik.com_rollouttests.yaml
+- bases/rollout.kuberik.com_rolloutstepchecks.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

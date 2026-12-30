@@ -88,6 +88,8 @@ var _ = BeforeSuite(func() {
 			filepath.Join("..", "..", "config", "crd", "external", "kustomize.toolkit.fluxcd.io_kustomizations.yaml", "kustomize.toolkit.fluxcd.io_kustomizations.yaml"),
 			filepath.Join("..", "..", "config", "crd", "external", "source.toolkit.fluxcd.io_ocirepositories.yaml", "source.toolkit.fluxcd.io_ocirepositories.yaml"),
 			filepath.Join("..", "..", "config", "crd", "external", "kuberik.com_rollouts.yaml", "kuberik.com_rollouts.yaml"),
+			filepath.Join("..", "..", "config", "crd", "external", "kuberik.com_healthchecks.yaml", "kuberik.com_healthchecks.yaml"),
+			filepath.Join("..", "..", "config", "crd", "external", "kuberik.com_resourcehealthchecks.yaml", "kuberik.com_resourcehealthchecks.yaml"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}

@@ -1,0 +1,16 @@
+apiVersion: rollout.kuberik.com/v1alpha1
+kind: RolloutStepCheck
+metadata:
+  name: api-step-1
+  labels:
+    app.kubernetes.io/name: openkruise-controller
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  # the Kruise Rollout in the same namespace, and the 1-based canary step the check gates
+  rolloutName: api
+  stepIndex: 1
+  # how long the canary pods of the step must have been healthy, and the deadline for the whole bake:
+  # timeout is absolute from the step's start (greater than time), not extra time on top of it
+  bake:
+    time: 5m
+    timeout: 15m
